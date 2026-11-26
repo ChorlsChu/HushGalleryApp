@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Hidden folders live outside the MediaStore index and can be on any volume,
+         so the provider needs the whole storage tree. -->
+    <root-path
+        name="storage"
+        path="/" />
+</paths>

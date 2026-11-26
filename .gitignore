@@ -1,0 +1,36 @@
+# Gradle / build output
+.gradle/
+build/
+/app/build/
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+
+# Local machine configuration
+local.properties
+*.iml
+/.idea/
+
+# Signing keys and other secrets — never commit these
+*.jks
+*.keystore
+*.p12
+keystore.properties
+signing.properties
+.env
+.env.*
+
+# Built app packages
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Freebuff Desktop workspace state
+.freebuff/
+
+# OS junk
+.DS_Store
+Thumbs.db
