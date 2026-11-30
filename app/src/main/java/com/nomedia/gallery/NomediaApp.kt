@@ -1,10 +1,17 @@
 package com.nomedia.gallery
 
+import android.app.Activity
+import android.content.Context
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,6 +25,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.mapSaver
@@ -32,10 +40,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.nomedia.gallery.data.GalleryAlbum
+import com.nomedia.gallery.data.HiddenAlbum
 import com.nomedia.gallery.data.StorageAccess
+import com.nomedia.gallery.data.TreeAccess
 import com.nomedia.gallery.ui.HomeScreen
 import com.nomedia.gallery.ui.HideFolderScreen
 import com.nomedia.gallery.ui.MediaGridScreen
+import com.nomedia.gallery.ui.MoveDestination
+import com.nomedia.gallery.ui.MoveToDialog
 import com.nomedia.gallery.ui.PermissionScreen
 import com.nomedia.gallery.ui.ViewerScreen
 import com.nomedia.gallery.ui.theme.NomediaTheme
@@ -46,6 +59,10 @@ private sealed interface Route {
     data object Home : Route
     data class Album(val path: String) : Route
     data class Viewer(val path: String, val index: Int) : Route
+
+    /** An album that other gallery apps can still see, opened to look through its media. */
+    data class Browsing(val path: String) : Route
+    data class BrowsingViewer(val path: String, val index: Int) : Route
     data object HidePicker : Route
 }
 
@@ -57,6 +74,9 @@ private val RouteSaver: Saver<Route, Any> = mapSaver(
             Route.HidePicker -> mapOf("type" to "picker")
             is Route.Album -> mapOf("type" to "album", "path" to route.path)
             is Route.Viewer -> mapOf("type" to "viewer", "path" to route.path, "index" to route.index)
+            is Route.Browsing -> mapOf("type" to "browsing", "path" to route.path)
+            is Route.BrowsingViewer ->
+                mapOf("type" to "browsingViewer", "path" to route.path, "index" to route.index)
         }
     },
     restore = { saved ->
@@ -64,6 +84,9 @@ private val RouteSaver: Saver<Route, Any> = mapSaver(
             "permission" -> Route.Permission
             "album" -> Route.Album(saved["path"] as String)
             "viewer" -> Route.Viewer(saved["path"] as String, saved["index"] as Int)
+            "browsing" -> Route.Browsing(saved["path"] as String)
+            "browsingViewer" ->
+                Route.BrowsingViewer(saved["path"] as String, saved["index"] as Int)
             "picker" -> Route.HidePicker
             else -> Route.Home
         }
@@ -79,6 +102,8 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
         var route by rememberSaveable(stateSaver = RouteSaver) { mutableStateOf<Route>(Route.Home) }
         var pendingUnhide by rememberSaveable { mutableStateOf<String?>(null) }
         var pendingHide by rememberSaveable { mutableStateOf<String?>(null) }
+        // The album whose ticked items are being moved, which is also where the picker opens.
+        var moveSource by remember { mutableStateOf<String?>(null) }
         val stateHolder = rememberSaveableStateHolder()
 
         val effectiveRoute = if (!state.hasAccess) Route.Permission else route
@@ -89,6 +114,19 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
             ActivityResultContracts.RequestMultiplePermissions(),
         ) {
             viewModel.refreshAccess()
+        }
+
+        // The folder the user hands over after a volume refused a plain file write.
+        val treeLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartActivityForResult(),
+        ) { result ->
+            val data = result.data
+            val uri = data?.data
+            if (result.resultCode == Activity.RESULT_OK && uri != null) {
+                viewModel.onTreeGranted(uri, data.flags)
+            } else {
+                viewModel.dismissTreeRequest()
+            }
         }
 
         DisposableEffect(lifecycleOwner) {
@@ -106,6 +144,12 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
             route = if (!state.hasAccess) Route.Permission else {
                 if (route is Route.Permission) Route.Home else route
             }
+        }
+
+        // Ticks belong to one album's grid, so leaving that album drops them.
+        LaunchedEffect(route) {
+            viewModel.clearMediaSelection()
+            moveSource = null
         }
 
         // Refresh only while the home screen is actually on screen, and only when the last
@@ -140,6 +184,8 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
             when (val current = route) {
                 is Route.Viewer -> route = Route.Album(current.path)
                 is Route.Album -> route = Route.Home
+                is Route.BrowsingViewer -> route = Route.Browsing(current.path)
+                is Route.Browsing -> route = Route.Home
                 Route.HidePicker -> {
                     val pickerPath = state.pickerPath
                     val pickerRoot = state.pickerRoot
@@ -158,18 +204,8 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
             }
         }
 
-        // Keep each screen's saveable state (scroll position etc.) alive while it is
-        // off-screen, the way Navigation Compose does. Keyed per target so every album
-        // and every folder level remembers its own offset.
-        val screenKey = when (val current = effectiveRoute) {
-            Route.Home -> "home"
-            is Route.Album -> "album:${current.path}"
-            Route.HidePicker -> "picker:${state.pickerPath.orEmpty()}"
-            else -> null
-        }
-
-        val screen: @Composable () -> Unit = {
-            when (val current = effectiveRoute) {
+        val screen: @Composable (Route) -> Unit = { target ->
+            when (val current = target) {
                 Route.Permission -> PermissionScreen(
                     onGrant = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -184,17 +220,27 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
                     tab = state.tab,
                     onTabChange = viewModel::selectTab,
                     hiddenAlbums = state.albums,
-                    scanningHidden = state.scanning,
+                    // Until the first scan lands the list is empty for a real reason, so keep
+                    // the spinner up instead of flashing "Nothing hidden yet".
+                    scanningHidden = state.scanning || !state.hasScanned,
                     onRefreshHidden = viewModel::scanAlbums,
                     onOpenAlbum = { route = Route.Album(it.path) },
                     galleryAlbums = state.galleryAlbums,
-                    scanningGallery = state.galleryScanning,
+                    scanningGallery = state.galleryScanning || !state.hasGalleryScanned,
                     onRefreshGallery = viewModel::loadGalleryAlbums,
-                    onPickAlbum = { pendingHide = it.path },
+                    onOpenGalleryAlbum = { album -> route = Route.Browsing(album.path) },
                     onBrowseFolders = {
                         viewModel.openFolderPicker()
                         route = Route.HidePicker
                     },
+                    albumGridDp = state.albumGridDp,
+                    onAlbumGridDpChange = viewModel::setAlbumGridDp,
+                    selectedPaths = state.selected,
+                    onToggleSelected = viewModel::toggleSelected,
+                    onClearSelection = viewModel::clearSelection,
+                    onSetSelected = viewModel::setSelected,
+                    onHideSelected = viewModel::hideFolders,
+                    onUnhideSelected = { viewModel.unhideFolders(it) },
                 )
 
                 is Route.Album -> {
@@ -203,13 +249,25 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
                         RouteLoading()
                     } else {
                         MediaGridScreen(
-                            album = album,
+                            title = album.name,
+                            items = album.items,
                             sortField = state.sortField,
                             sortAscending = state.sortAscending,
                             onSortChange = viewModel::setSort,
                             onBack = { route = Route.Home },
                             onUnhide = { pendingUnhide = album.path },
                             onOpenItem = { route = Route.Viewer(album.path, it) },
+                            selectedPaths = state.selectedMedia,
+                            onToggleSelected = viewModel::toggleSelectedMedia,
+                            onClearSelection = viewModel::clearMediaSelection,
+                            onSetSelected = viewModel::setSelectedMedia,
+                            onMoveSelected = {
+                                // Destinations include visible albums, so make sure that list is
+                                // as fresh as the one already on screen.
+                                viewModel.loadGalleryAlbums()
+                                moveSource = album.path
+                            },
+                            moving = state.moving,
                         )
                     }
                 }
@@ -223,6 +281,50 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
                             items = album.items,
                             initialIndex = current.index,
                             onBack = { route = Route.Album(current.path) },
+                        )
+                    }
+                }
+
+                is Route.Browsing -> {
+                    // Rescanned on every visit, so files removed or added since the last look
+                    // show up without a manual refresh. Cached items stay on screen meanwhile.
+                    LaunchedEffect(current.path) { viewModel.loadVisibleAlbum(current.path) }
+                    val items = state.visibleAlbumItems[current.path]
+                    if (items == null) {
+                        RouteLoading()
+                    } else {
+                        MediaGridScreen(
+                            title = File(current.path).name,
+                            items = items,
+                            sortField = state.sortField,
+                            sortAscending = state.sortAscending,
+                            onSortChange = viewModel::setSort,
+                            onBack = { route = Route.Home },
+                            onHide = { pendingHide = current.path },
+                            onOpenItem = { route = Route.BrowsingViewer(current.path, it) },
+                            selectedPaths = state.selectedMedia,
+                            onToggleSelected = viewModel::toggleSelectedMedia,
+                            onClearSelection = viewModel::clearMediaSelection,
+                            onSetSelected = viewModel::setSelectedMedia,
+                            onMoveSelected = {
+                                viewModel.loadGalleryAlbums()
+                                moveSource = current.path
+                            },
+                            moving = state.moving,
+                        )
+                    }
+                }
+
+                is Route.BrowsingViewer -> {
+                    val items = state.visibleAlbumItems[current.path]
+                    if (items == null) {
+                        LaunchedEffect(current.path) { viewModel.loadVisibleAlbum(current.path) }
+                        RouteLoading()
+                    } else {
+                        ViewerScreen(
+                            items = items,
+                            initialIndex = current.index,
+                            onBack = { route = Route.Browsing(current.path) },
                         )
                     }
                 }
@@ -248,10 +350,28 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
             }
         }
 
-        if (screenKey != null) {
-            stateHolder.SaveableStateProvider(key = screenKey, content = screen)
-        } else {
-            screen()
+        // Each screen fades in over the one it replaces, so opening an album does not snap.
+        // Saveable state (scroll position etc.) stays alive per target, the way Navigation
+        // Compose does, so every album and every folder level remembers its own offset.
+        AnimatedContent(
+            targetState = effectiveRoute,
+            transitionSpec = {
+                fadeIn(animationSpec = tween(durationMillis = 220, delayMillis = 60)) togetherWith
+                    fadeOut(animationSpec = tween(durationMillis = 120))
+            },
+            label = "route",
+        ) { target ->
+            val screenKey = when (target) {
+                Route.Home -> "home"
+                is Route.Album -> "album:${target.path}"
+                Route.HidePicker -> "picker:${state.pickerPath.orEmpty()}"
+                else -> null
+            }
+            if (screenKey != null) {
+                stateHolder.SaveableStateProvider(key = screenKey) { screen(target) }
+            } else {
+                screen(target)
+            }
         }
 
         pendingHide?.let { path ->
@@ -268,11 +388,62 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
                 confirmButton = {
                     TextButton(onClick = {
                         viewModel.hideFolder(path)
+                        // The album is no longer visible, so its screen has nothing to show.
+                        val currentRoute = route
+                        if (currentRoute is Route.Browsing && currentRoute.path == path) {
+                            route = Route.Home
+                        } else if (currentRoute is Route.BrowsingViewer &&
+                            currentRoute.path == path
+                        ) {
+                            route = Route.Home
+                        }
                         pendingHide = null
                     }) { Text("Hide") }
                 },
                 dismissButton = {
                     TextButton(onClick = { pendingHide = null }) { Text("Cancel") }
+                },
+            )
+        }
+
+        state.treeRequest?.let { request ->
+            val names = request.paths.joinToString(", ") { File(it).name }
+            val unhiding = request.action == TreeAction.UNHIDE
+            AlertDialog(
+                onDismissRequest = viewModel::dismissTreeRequest,
+                title = { Text("Allow access to this folder?") },
+                text = {
+                    Text(
+                        "Android does not let apps change files on a removable SD card, even " +
+                            "with All files access. Pick the card, or the folder that holds " +
+                            "\"$names\", and tap \"Use this folder\" so Hush can " +
+                            "${if (unhiding) "unhide" else "hide"} " +
+                            "${if (request.paths.size == 1) "it" else "them"}. Hush only " +
+                            "touches .nomedia and .HiddenMedia there.",
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        treeLauncher.launch(TreeAccess.requestIntent(context, File(request.path)))
+                    }) { Text("Choose folder") }
+                },
+                dismissButton = {
+                    TextButton(onClick = viewModel::dismissTreeRequest) { Text("Not now") }
+                },
+            )
+        }
+
+        moveSource?.let { source ->
+            val destinations = remember(source, state.albums, state.galleryAlbums) {
+                moveDestinations(context, state.albums, state.galleryAlbums, source)
+            }
+            MoveToDialog(
+                destinations = destinations,
+                itemCount = state.selectedMedia.size,
+                onDismiss = { moveSource = null },
+                onPick = { destination ->
+                    viewModel.moveSelectedMedia(destination.path)
+                    moveSource = null
                 },
             )
         }
@@ -299,6 +470,40 @@ fun NomediaApp(viewModel: GalleryViewModel = viewModel()) {
             )
         }
     }
+}
+
+/**
+ * Albums a move can go into: hidden albums first, then the visible ones, never the album the
+ * files already sit in. The subtitle says which kind it is, because moving into a hidden album
+ * also takes the file out of Samsung Gallery, and moving out of one puts it back.
+ */
+private fun moveDestinations(
+    context: Context,
+    hiddenAlbums: List<HiddenAlbum>,
+    galleryAlbums: List<GalleryAlbum>,
+    source: String,
+): List<MoveDestination> {
+    val seen = HashSet<String>()
+    val destinations = mutableListOf<MoveDestination>()
+    for (album in hiddenAlbums) {
+        if (album.path == source || !seen.add(album.path)) continue
+        destinations += MoveDestination(
+            path = album.path,
+            name = album.name,
+            subtitle = "${album.items.size} items · hidden",
+            onRemovable = TreeAccess.isRemovable(context, File(album.path)),
+        )
+    }
+    for (album in galleryAlbums) {
+        if (album.path == source || !seen.add(album.path)) continue
+        destinations += MoveDestination(
+            path = album.path,
+            name = album.name,
+            subtitle = "${album.count} items · visible",
+            onRemovable = TreeAccess.isRemovable(context, File(album.path)),
+        )
+    }
+    return destinations.sortedBy { it.name.lowercase() }
 }
 
 @Composable

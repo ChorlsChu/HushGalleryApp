@@ -79,8 +79,13 @@ fun GalleryThumb(
         if (uri == null) {
             null
         } else {
+            // One key per cover, without the requested size: resizing the album grid or
+            // scrolling back to it then reuses the decoded bitmap instead of decoding again.
+            val cacheKey = "$uri@$isVideo"
             ImageRequest.Builder(context)
                 .data(uri)
+                .memoryCacheKey(cacheKey)
+                .diskCacheKey(cacheKey)
                 .apply {
                     if (isVideo) {
                         videoFramePercent(0.1)

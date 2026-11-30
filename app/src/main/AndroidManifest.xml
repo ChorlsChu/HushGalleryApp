@@ -13,6 +13,19 @@
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
 
+    <!--
+        Hush works entirely offline: no internet permission is declared, and the two below are
+        pulled in by libraries (Coil's fetchers, Media3's streaming) and removed again. Without
+        INTERNET the app cannot open a socket at all. To enable ads later, delete the INTERNET
+        line and add the AdMob dependency, application id and banner unit id (see BannerAd.kt).
+    -->
+    <uses-permission
+        android:name="android.permission.INTERNET"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.ACCESS_NETWORK_STATE"
+        tools:node="remove" />
+
     <application
         android:name=".NomediaApplication"
         android:allowBackup="false"

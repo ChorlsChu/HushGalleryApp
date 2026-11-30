@@ -18,15 +18,22 @@ class NomediaApplication : Application(), ImageLoaderFactory {
             .components { add(VideoFrameDecoder.Factory()) }
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.25)
+                    // Album covers are re-used constantly while scrolling back up a list, so
+                    // keep as many as the app can comfortably hold.
+                    .maxSizePercent(0.30)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("thumbnails"))
-                    .maxSizeBytes(64L * 1024 * 1024)
+                    // Large enough that scrolling can come back to a cover without decoding it
+                    // again; a small cache thrashes on libraries with hundreds of albums.
+                    .maxSizeBytes(256L * 1024 * 1024)
                     .build()
             }
             .crossfade(false)
+            // Hush is offline: every image comes from a file or a MediaStore content URI, so
+            // there is no network to watch for and nothing to fetch over it.
+            .networkObserverEnabled(false)
             .build()
 }

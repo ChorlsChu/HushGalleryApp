@@ -1,7 +1,10 @@
 package com.nomedia.gallery.ui
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,17 +29,36 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nomedia.gallery.data.GalleryAlbum
 import java.io.File
+import kotlin.math.roundToInt
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GalleryAlbumsContent(
     albums: List<GalleryAlbum>,
     scanning: Boolean,
-    onPick: (GalleryAlbum) -> Unit,
+    selectionMode: Boolean,
+    selectedPaths: Set<String>,
+    onAlbumClick: (GalleryAlbum) -> Unit,
+    onAlbumLongClick: (GalleryAlbum) -> Unit,
     onBrowseFolders: () -> Unit,
+    cellMinWidth: Dp = 160.dp,
+    // Where the pinch stands, which may differ from the animated [cellMinWidth] on screen.
+    pinchDp: Int = cellMinWidth.value.roundToInt(),
+    onCellMinWidthResize: (Int) -> Unit = {},
+    onCellMinWidthResizeEnd: () -> Unit = {},
 ) {
+    val pinch = rememberPinchToResize(
+        currentDp = pinchDp,
+        onResize = onCellMinWidthResize,
+        onResizeEnd = onCellMinWidthResizeEnd,
+    )
+
     when {
         scanning && albums.isEmpty() -> LoadingState()
         albums.isEmpty() -> EmptyState(
@@ -46,29 +68,65 @@ fun GalleryAlbumsContent(
             onAction = onBrowseFolders,
         )
         else -> LazyVerticalGrid(
-            columns = GridCells.Adaptive(160.dp),
-            modifier = Modifier.fillMaxSize(),
+            columns = GridCells.Adaptive(cellMinWidth),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(pinch),
             contentPadding = PaddingValues(12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(
-                    "Tap an album to hide it from Samsung Gallery and other media apps.",
+                    "Tap an album to look through it here, or touch and hold one to pick several " +
+                        "albums and hide them together. Pinch the list with two fingers to resize " +
+                        "the cards.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            items(albums, key = { it.path }) { album ->
-                GalleryAlbumCard(album = album, onClick = { onPick(album) })
+            items(albums, key = { it.path }, contentType = { "album" }) { album ->
+                GalleryAlbumCard(
+                    album = album,
+                    selectionMode = selectionMode,
+                    selected = album.path in selectedPaths,
+                    onClick = { onAlbumClick(album) },
+                    onLongClick = { onAlbumLongClick(album) },
+                    // Same reflow animation as the hidden list: cards glide to their new columns
+                    // when the row count changes.
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = null,
+                        placementSpec = tween(220, easing = FastOutSlowInEasing),
+                        fadeOutSpec = null,
+                    ),
+                )
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GalleryAlbumCard(album: GalleryAlbum, onClick: () -> Unit) {
-    Column(Modifier.clickable(onClick = onClick)) {
+private fun GalleryAlbumCard(
+    album: GalleryAlbum,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onLongClick: () -> Unit = {},
+) {
+    val haptics = LocalHapticFeedback.current
+    Column(
+        modifier
+            .clip(RoundedCornerShape(16.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            ),
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -76,7 +134,11 @@ private fun GalleryAlbumCard(album: GalleryAlbum, onClick: () -> Unit) {
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xFF1C1C1E)),
         ) {
-            GalleryThumb(uri = album.coverUri, isVideo = album.coverIsVideo, modifier = Modifier.fillMaxSize())
+            GalleryThumb(
+                uri = album.coverUri,
+                isVideo = album.coverIsVideo,
+                modifier = Modifier.fillMaxSize(),
+            )
             if (album.coverIsVideo) {
                 Icon(
                     Icons.Filled.PlayCircleFilled,
@@ -87,11 +149,16 @@ private fun GalleryAlbumCard(album: GalleryAlbum, onClick: () -> Unit) {
                         .size(36.dp),
                 )
             }
+            SelectionOutline(selected, Modifier.fillMaxSize(), RoundedCornerShape(16.dp))
+            if (rememberOnRemovableVolume(album.path)) {
+                StorageBadge(Modifier.align(Alignment.TopStart).padding(8.dp))
+            }
+            SelectionMark(selected, selectionMode)
         }
         Text(
             album.name,
             style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.padding(top = 8.dp),
+            modifier = Modifier.padding(top = 8.dp, start = 2.dp, end = 2.dp),
             maxLines = 1,
         )
         val parent = File(album.path).parentFile?.name
@@ -100,6 +167,7 @@ private fun GalleryAlbumCard(album: GalleryAlbum, onClick: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
+            modifier = Modifier.padding(start = 2.dp, end = 2.dp, bottom = 4.dp),
         )
     }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
+import android.util.Log
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.BasicFileAttributes
@@ -53,6 +54,26 @@ object NomediaScanner {
         return albumsFrom(findMarkers(listOf(folder))).firstOrNull()
     }
 
+    /**
+     * Items of a folder that other gallery apps can still see. Only files sitting directly in the
+     * folder count: MediaStore gives every subfolder its own album, and a hidden subfolder must
+     * never leak into its parent, so this matches the count shown on the album card.
+     */
+    fun visibleAlbum(folder: File): HiddenAlbum? {
+        if (!folder.isDirectory) return null
+        if (File(folder, MARKER_OMIT).isFile || isIgnoredDirectory(folder.name)) return null
+        val items = folder.listFiles()
+            ?.filter { it.isFile && isMediaName(it.name) }
+            ?.mapNotNull { mediaItem(it) }
+            ?: return null
+        if (items.isEmpty()) return null
+        return HiddenAlbum(
+            path = folder.absolutePath,
+            name = folder.name.ifBlank { folder.absolutePath },
+            items = items,
+        )
+    }
+
     fun listFolders(directory: File): List<FolderEntry> {
         val children = directory.listFiles() ?: return emptyList()
         return children
@@ -81,20 +102,61 @@ object NomediaScanner {
         }
     }
 
+    /** Why a hide did or did not work, so the UI can name the cause instead of "failed". */
+    sealed interface HideResult {
+        data object Success : HideResult
+
+        /**
+         * The volume would not take a plain file write. Removable cards often answer this even
+         * while All files access is granted, so the caller can retry through a user-granted
+         * folder before giving up (see [TreeAccess]).
+         */
+        data class Denied(val reason: String) : HideResult
+        data class Failure(val reason: String) : HideResult
+    }
+
     /**
      * Writes both markers. This also adopts a folder something else hid and repairs one
      * whose `.nomedia` disappeared, because it only fills in whatever is missing.
      */
-    fun hideFolder(folder: File): Boolean {
-        if (!folder.isDirectory) return false
+    fun hideFolder(folder: File): HideResult {
+        if (!folder.isDirectory) {
+            return HideResult.Failure("its folder can no longer be reached")
+        }
         return try {
             // The app's marker goes first: a hide interrupted halfway looks BROKEN, which
             // the folder picker can repair, instead of claiming a folder that is still visible.
             touch(File(folder, MARKER_OWNED))
             touch(File(folder, MARKER_OMIT))
-            File(folder, MARKER_OMIT).isFile && File(folder, MARKER_OWNED).isFile
-        } catch (_: Exception) {
-            false
+            if (File(folder, MARKER_OMIT).isFile && File(folder, MARKER_OWNED).isFile) {
+                HideResult.Success
+            } else {
+                HideResult.Failure("the storage volume refused the write")
+            }
+        } catch (error: Exception) {
+            // Removable volumes often mount read-only, and the driver error says which.
+            Log.w("Hush", "Could not hide ${folder.absolutePath}", error)
+            if (isAccessDenied(error)) {
+                HideResult.Denied("storage access was denied")
+            } else {
+                HideResult.Failure(describe(error))
+            }
+        }
+    }
+
+    private fun isAccessDenied(error: Exception): Boolean {
+        val text = error.message.orEmpty().lowercase()
+        return "eacces" in text || "eperm" in text || "permission denied" in text ||
+            "operation not permitted" in text || error is SecurityException
+    }
+
+    private fun describe(error: Exception): String {
+        val text = error.message.orEmpty().lowercase()
+        return when {
+            "erofs" in text || "read-only" in text -> "the volume is mounted read-only"
+            isAccessDenied(error) -> "storage access was denied"
+            "enospc" in text || "no space" in text -> "the volume is full"
+            else -> "the folder could not be written"
         }
     }
 
@@ -208,19 +270,26 @@ object NomediaScanner {
                 if (isIgnoredDirectory(child.name)) continue
                 walkMedia(child, albumPath, omitPaths, out)
             } else {
-                val name = child.name
-                if (!isMediaName(name)) continue
-                val modified = attributes?.lastModifiedTime()?.toMillis() ?: child.lastModified()
-                out += MediaItem(
-                    path = child.absolutePath,
-                    name = name,
-                    isVideo = isVideoName(name),
-                    lastModified = modified,
-                    dateCreated = attributes?.creationTime()?.toMillis()?.takeIf { it > 0 } ?: modified,
-                    sizeBytes = attributes?.size() ?: child.length(),
-                )
+                mediaItem(child, attributes)?.let { out += it }
             }
         }
+    }
+
+    private fun mediaItem(
+        file: File,
+        attributes: BasicFileAttributes? = readAttributes(file),
+    ): MediaItem? {
+        val name = file.name
+        if (!isMediaName(name)) return null
+        val modified = attributes?.lastModifiedTime()?.toMillis() ?: file.lastModified()
+        return MediaItem(
+            path = file.absolutePath,
+            name = name,
+            isVideo = isVideoName(name),
+            lastModified = modified,
+            dateCreated = attributes?.creationTime()?.toMillis()?.takeIf { it > 0 } ?: modified,
+            sizeBytes = attributes?.size() ?: file.length(),
+        )
     }
 
     /** One stat per entry instead of the several java.io.File calls it replaces. */

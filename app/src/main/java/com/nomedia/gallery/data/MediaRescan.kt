@@ -15,6 +15,16 @@ object MediaRescan {
             ?.filter { NomediaScanner.isMediaFile(it) }
             ?.take(300)
             ?.forEach { paths += it.absolutePath }
+        scanFiles(context, paths)
+    }
+
+    /**
+     * Scans exact paths. Used after a move: the destination files appear as new rows, and the
+     * paths that no longer exist are dropped from MediaStore instead of lingering as broken
+     * entries in other gallery apps.
+     */
+    fun scanFiles(context: Context, paths: List<String>) {
+        if (paths.isEmpty()) return
         MediaScannerConnection.scanFile(
             context,
             paths.toTypedArray(),

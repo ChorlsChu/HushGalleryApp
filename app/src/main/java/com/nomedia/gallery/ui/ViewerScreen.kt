@@ -5,9 +5,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
@@ -38,6 +43,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem as ExoMediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -47,6 +53,10 @@ import coil.request.videoFramePercent
 import com.nomedia.gallery.data.MediaItem
 import com.nomedia.gallery.data.VideoLauncher
 import java.io.File
+import kotlinx.coroutines.delay
+
+/** How long a video has to stay on screen before its silent preview starts playing. */
+private const val PREVIEW_START_DELAY_MS = 2_000L
 
 @Composable
 fun ViewerScreen(
@@ -111,6 +121,8 @@ fun ViewerScreen(
             onClick = onBack,
             modifier = Modifier
                 .align(Alignment.TopStart)
+                // The app draws edge to edge, so keep clear of the status bar.
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
                 .padding(8.dp),
         ) {
             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
@@ -126,8 +138,21 @@ fun ViewerScreen(
 
 @Composable
 private fun VideoPage(item: MediaItem, isCurrent: Boolean, paused: Boolean) {
+    var previewStarted by remember(item.path) { mutableStateOf(false) }
+
+    // Waiting a moment before autoplaying keeps swiping through videos cheap: no player is
+    // built and no frame is decoded unless the video actually stays on screen.
+    LaunchedEffect(item.path, isCurrent) {
+        if (!isCurrent) {
+            previewStarted = false
+            return@LaunchedEffect
+        }
+        delay(PREVIEW_START_DELAY_MS)
+        previewStarted = true
+    }
+
     Box(Modifier.fillMaxSize()) {
-        if (isCurrent) {
+        if (isCurrent && previewStarted) {
             VideoPreview(item = item, playing = !paused)
         } else {
             VideoStill(item = item)
@@ -136,7 +161,10 @@ private fun VideoPage(item: MediaItem, isCurrent: Boolean, paused: Boolean) {
             path = item.path,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 40.dp),
+                // Sit above the system navigation bar (3-button or gesture) instead of
+                // underneath it, plus a little breathing room.
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                .padding(bottom = 24.dp),
         )
     }
 }
@@ -179,10 +207,19 @@ private fun VideoPreview(item: MediaItem, playing: Boolean) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    // A codec or container the device cannot decode: keep the still frame instead of a
+    // black page, and let the play button hand the file to the system player.
+    var failed by remember(item.path) { mutableStateOf(false) }
+
     val player = remember(item.path) {
         ExoPlayer.Builder(context).build().apply {
             volume = 0f
             repeatMode = Player.REPEAT_MODE_ONE
+            addListener(object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) {
+                    failed = true
+                }
+            })
             setMediaItem(ExoMediaItem.fromUri(Uri.fromFile(File(item.path))))
             prepare()
         }
@@ -196,16 +233,20 @@ private fun VideoPreview(item: MediaItem, playing: Boolean) {
         player.playWhenReady = playing && resumed
     }
 
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                useController = false
-                this.player = player
-            }
-        },
-        update = { it.player = player },
-        modifier = Modifier.fillMaxSize(),
-    )
+    if (failed) {
+        VideoStill(item = item)
+    } else {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    useController = false
+                    this.player = player
+                }
+            },
+            update = { it.player = player },
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
 }
 
 @Composable
